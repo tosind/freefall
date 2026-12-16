@@ -229,7 +229,13 @@ def _path_dirs(env: dict[str, str]) -> list[str]:
         cwd = None
     out = []
     for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+        if not entry or not os.path.isabs(entry):
+            continue
+        if sys.platform == "win32":
+            # Do not resolve untrusted PATH entries (including network paths).
+            if os.path.normcase(os.path.normpath(entry)) == os.path.normcase(cwd or ""):
+                continue
+        elif os.path.realpath(entry) == cwd:
             continue
         out.append(entry)
     return out
@@ -253,7 +259,7 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
+        if folder in seen or (sys.platform != "win32" and not _safe_owner(Path(folder))):
             continue
         seen.add(folder)
         found = trusted_executable(os.path.join(folder, "codex.exe" if sys.platform == "win32" else "codex"))
@@ -596,6 +602,10 @@ class CodexClient:
             timeout=30,
         )
         await self.t.send({"method": "initialized"})
+        await self.refresh_account()
+
+    async def refresh_account(self) -> None:
+        self.account = None
         acct = await self.request("account/read", {}, timeout=30)
         self.account = acct.get("account") if isinstance(acct, dict) else None
 
@@ -637,15 +647,16 @@ class CodexClient:
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self.t.send({"method": method, "id": rid, "params": params})
         try:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the reply arrives (see stream()).
             async with asyncio.timeout(timeout):
+                await self.t.send({"method": method, "id": rid, "params": params})
                 msg = await fut
         except TimeoutError as exc:
-            self._pending.pop(rid, None)
             raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
+        finally:
+            self._pending.pop(rid, None)
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
             raise ProviderError(f"Codex {method} failed: {str(err.get('message') or 'error')[:200]}")
@@ -683,6 +694,7 @@ _LOCKS: dict[tuple[str | None, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lo
 # MCP servers and verified the running process. Reuse that exact process,
 # not its launch flags for a new process.
 _WARM: dict[tuple[str, str | None], CodexClient] = {}
+_STARTS: dict[tuple[str, str | None], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
 
 
 async def shared_client(
@@ -720,6 +732,7 @@ async def close_all() -> None:
         await client.close()
     _LOCKS.clear()
     _WARM.clear()
+    _STARTS.clear()
 
 
 # ------------------------------------------------------------------------ provider
@@ -793,19 +806,28 @@ class ChatGPTProvider:
 
     async def _client(self) -> CodexClient:
         key = (self.codex_bin, self.workdir) if self.codex_bin and self._factory is None else None
-        warm = _WARM.get(key) if key and self._argv is None else None
-        if warm and not warm.closed and warm.loop is asyncio.get_running_loop():
-            client = warm
+        if key and self._argv is None:
+            loop = asyncio.get_running_loop()
+            if key not in _STARTS or _STARTS[key][0] is not loop:
+                _STARTS[key] = (loop, asyncio.Lock())
+            # A session warm-up and its first request often arrive together.
+            # Only one may enumerate features and MCP servers or start Codex.
+            async with _STARTS[key][1]:
+                client = _WARM.get(key)
+                if client and not client.closed and client.loop is loop:
+                    await client.refresh_account()
+                else:
+                    # No cached flags after cancellation, failure or restart.
+                    argv = await asyncio.to_thread(launch_argv, self.codex_bin)
+                    if self.workdir:
+                        Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+                    client = await shared_client(argv, self.workdir, None)
+                    _WARM[key] = client
         else:
-            production_launch = key is not None and self._argv is None
-            # When the old server exits, enumerate features and MCP servers again.
             argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
             if self.workdir:
                 Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
             client = await shared_client(argv, self.workdir, self._factory)
-            if production_launch:
-                _WARM[key] = client
-                self._argv = None
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         if not isinstance(client.account, dict) or client.account.get("type") != "chatgpt":

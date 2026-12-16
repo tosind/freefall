@@ -149,12 +149,17 @@ def _acl(path: Path):
             k.LocalFree(descriptor)
 
 
+def _fixed(path: Path) -> bool:
+    # Reject UNC, device paths and alternate data streams before filesystem I/O.
+    if not path.is_absolute() or len(path.drive) != 2 or path.drive[1] != ":" or ":" in str(path)[2:]:
+        return False
+    _, k = _api()
+    return k.GetDriveTypeW(path.anchor) == 3  # DRIVE_FIXED
+
+
 def safe_path(path: Path, *, ancestor=False) -> bool:
     try:
-        if not path.is_absolute() or path.lstat().st_file_attributes & 0x400:
-            return False
-        _, k = _api()
-        if k.GetDriveTypeW(path.anchor) != 3:  # DRIVE_FIXED
+        if not _fixed(path) or path.lstat().st_file_attributes & 0x400:
             return False
         owner, aces = _acl(path)
         return acl_trusted(owner, aces, current_sid(), ancestor=ancestor)
@@ -164,10 +169,11 @@ def safe_path(path: Path, *, ancestor=False) -> bool:
 
 def trusted_binary(path: Path) -> bool:
     try:
-        if path.suffix.lower() != ".exe" or not path.is_file() or not path.is_absolute():
+        if path.suffix.lower() != ".exe" or not _fixed(path):
             return False
-        if path.resolve(strict=True) != path:
+        # Inspect from root to leaf before following any component.
+        if not all(safe_path(p, ancestor=True) for p in reversed(path.parents[1:])):
             return False
-        return safe_path(path) and safe_path(path.parent) and all(safe_path(p, ancestor=True) for p in path.parents[1:])
-    except (OSError, ValueError, RuntimeError):
+        return safe_path(path.parent) and safe_path(path) and path.is_file() and path.resolve(strict=True) == path
+    except (OSError, ValueError, RuntimeError, AttributeError, C.ArgumentError):
         return False

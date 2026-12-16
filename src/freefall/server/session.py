@@ -687,13 +687,14 @@ class Session:
                 if not isinstance(replay, bool):
                     raise ValueError("invalid replay flag")
                 required = d.get("routine_only", False)
-                if not isinstance(required, bool) or (
-                    required and (replay or not routines.match(self.routines, d["text"], exact=True))
-                ):
+                if not isinstance(required, bool) or (required and replay):
                     raise ValueError("unknown routine")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
-                await self.start(d["text"], user=not replay)
+                text = d["text"]
+                if not replay and text.startswith("/workflow "):
+                    text, required = "run " + text[10:], True
+                await self.start(text, user=not replay, routine_only=required)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -980,11 +981,11 @@ class Session:
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
-            # Named AX actions skip the vision model when the current private
-            # frame has one exact enabled target. Otherwise use the normal planner.
+            # Quoted actions in a private app are exact requests. Never turn
+            # missing or ambiguous targets into a guess by the planner.
             if self.private_capture and (mode or self.mode) != "guide":
                 named = instant.named_intent(text)
-                if named and instant.named_line(named, self.elements.latest, self.ring.newest()):
+                if named:
                     return self.start_instant(text, named, mode, decider, user=user)
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app

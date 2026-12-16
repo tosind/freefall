@@ -4,6 +4,34 @@ Independent MIT-licensed fork of walidboulanouar/freefall. The upstream
 project, license, command grammar, confirmation rules, privacy controls,
 ephemeral Codex threads, MCP isolation and emergency stop remain intact.
 
+## Portable Windows x64 preview
+
+Extract the entire ZIP to a short local folder in your profile. Open
+`Start-Freefall.cmd` as a normal user. No MSI, administrator account,
+system Python, PATH change or background service is needed. The executable
+is unsigned. Leave Windows protections on. The upstream MSI is a separate build.
+
+1. Startup runs a synthetic scroll in dry-run. It captures no real window.
+2. Open a non-sensitive Notepad window and enter `notepad` when asked.
+   The topmost visible instance is selected again for each task. Other
+   windows of that process can also be visible. Try `scroll down`.
+3. Use `/app` to change apps, `/workflows` to list local routines and
+   `/workflow NAME` to preview one. The console reports elapsed time including
+   process startup. It never repeats a failed task automatically.
+4. Optional `/chatgpt` checks for your own Codex sign-in. When planning,
+   Codex receives the task, app images and UI text. Dry-run prevents input
+   but does not prevent sending this data to the planner. `/local` disables
+   planning and closes Codex. Startup defaults to local only.
+5. Only `/act TASK` plus a typed `YES` permits background input for one task.
+   The client denies further confirmation requests and refuses drive mode.
+   Press Esc twice to stop, or close the console if an elevated window has
+   focus. Use `/quit` to exit. Delete the extracted folder to remove the app.
+   User data under `~/.freefall` is separate.
+
+The launcher sends each task over stdin. A fresh one-use secret authenticates
+the client to an ephemeral loopback WebSocket. This console has no MCP
+control listener. The standalone MCP setup is documented below.
+
 ## Windows ChatGPT plan (preview)
 
 - Native Windows executable ownership and DACL inspection uses Win32 APIs.
@@ -26,9 +54,7 @@ ephemeral Codex threads, MCP isolation and emergency stop remain intact.
 
 Say or type `click "Search"`, `press "Apply"` or `focus "Search"` with
 one app privately shared. A matching current accessibility table and unique
-enabled control of the appropriate role skips the model. Ambiguous or missing
-matches use the existing planner and its vision/pointer lane; if a resolved
-target changes before execution, the local action stops. The native client
+enabled control of the appropriate role skips the model. Missing, changed or ambiguous targets stop the quoted action without a planner retry. The native client
 revalidates identity and every command still uses the existing safety gate.
 This is in addition to the upstream instant grammar. The browser-only
 shortcuts `focus the address bar`, `go to the top of the page` and

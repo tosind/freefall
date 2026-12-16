@@ -144,6 +144,9 @@ def test_warm_verified_process_skips_second_launch(monkeypatch):
             account = {"type": "chatgpt"}
             loop = asyncio.get_running_loop()
 
+            async def refresh_account(self):
+                pass
+
         client = Client()
 
         async def shared(argv, cwd, factory):
@@ -184,3 +187,121 @@ def test_mcp_wait_no_screen():
         assert "done" in str(result)
 
     asyncio.run(run())
+
+
+def test_private_quoted_target_never_falls_back_to_vision(tmp_path, monkeypatch):
+    async def run():
+        async with app(tmp_path, monkeypatch) as client:
+            client.frame(BUTTON, dict(BUTTON, n=7))
+            assert (await client.ask('click "Search"'))["state"] == "stopped"
+            assert client.lines == []
+
+    asyncio.run(run())
+
+
+def test_console_exact_workflow_stops_if_element_changed(tmp_path, monkeypatch):
+    async def run():
+        async with app(tmp_path, monkeypatch, enabled=False) as client:
+            (tmp_path / "workflows.json").write_text(
+                json.dumps({"routines": [{"name": "weekly", "plan": search().candidate("done").payload()}]})
+            )
+            client.frame(FIELD, dict(BUTTON, title="Other"))
+            assert (await client.ask("/workflow weekly"))["state"] == "stopped"
+            assert client.lines == ['type #1 "Jev"']
+            with pytest.raises(ValueError, match="unknown routine"):
+                await client.ask("/workflow deleted")
+
+    asyncio.run(run())
+
+
+def test_requests_dont_leak_pending_futures_on_stalled_send():
+    class Slow:
+        async def send(self, msg):
+            await asyncio.sleep(5)
+
+    async def run():
+        c = chatgpt.CodexClient(Slow())
+        with pytest.raises(chatgpt.ProviderError, match="did not answer"):
+            await c.request("ping", {}, timeout=0.01)
+        assert not c._pending
+
+    asyncio.run(run())
+
+
+def test_warm_up_race_and_account_change(monkeypatch):
+    async def run():
+        calls = []
+
+        class Client:
+            closed = False
+            account = {"type": "chatgpt"}
+            loop = asyncio.get_running_loop()
+
+            async def refresh_account(self):
+                calls.append("refresh")
+
+        client = Client()
+
+        async def shared(*args):
+            await asyncio.sleep(0.01)
+            return client
+
+        def argv(binary):
+            calls.append("launch")
+            return [binary]
+
+        monkeypatch.setattr(chatgpt, "shared_client", shared)
+        monkeypatch.setattr(chatgpt, "launch_argv", argv)
+        a, b = [chatgpt.ChatGPTProvider(codex_bin="/trusted/cli") for _ in range(2)]
+        try:
+            await asyncio.gather(a.warm(), b.warm())
+            assert calls == ["launch", "refresh"]
+            client.account = {"type": "apiKey"}
+            with pytest.raises(chatgpt.ProviderError, match="requires a ChatGPT sign-in"):
+                await a._client()
+        finally:
+            chatgpt._WARM.clear()
+            chatgpt._STARTS.clear()
+
+    asyncio.run(run())
+
+
+def test_preview_no_task_on_command_line_and_no_full_screen(tmp_path):
+    from freefall.windows_preview import command
+
+    text = 'click "Café & テスト"'
+    args, raw = command(tmp_path / "client.exe", 4545, "notepad.exe", text, "dry-run")
+    assert args[1] == "--text-stdin" and raw.decode() == text and text not in args
+    assert args[args.index("--private") + 1] == "notepad"
+    for app_name in ("", "--fake", "C:/windows", "f\no"):
+        with pytest.raises(ValueError):
+            command(tmp_path / "client.exe", 4545, app_name, text, "dry-run")
+    with pytest.raises(ValueError):
+        command(tmp_path / "client.exe", 4545, "app", text, "drive")
+
+
+def test_preview_one_use_secret():
+    from freefall.windows_preview import authorize
+    from websockets.datastructures import Headers
+
+    s = "a" * 64
+    check = authorize(s)
+    c = SimpleNamespace(respond=lambda code, message: code)
+
+    def attempt(values):
+        h = Headers()
+        for v in values:
+            h["x-freefall-preview"] = v
+        return check(c, SimpleNamespace(path="/v1/session", headers=h))
+
+    assert attempt([]) == attempt(["wrong"]) == attempt([s, s]) == 403
+    assert attempt([s]) is None
+    assert attempt([s]) == 403
+
+
+def test_windows_remote_and_device_paths_rejected_before_access(monkeypatch):
+    from pathlib import PureWindowsPath
+
+    monkeypatch.setattr(win, "_api", lambda: pytest.fail("must not inspect a nonlocal path"))
+    for path in (r"\\server\share\codex.exe", r"\\?\C:\codex.exe", r"C:\file:stream.exe", r".\codex.exe"):
+        assert not win._fixed(PureWindowsPath(path))
