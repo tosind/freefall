@@ -1,0 +1,15 @@
+{
+  "routines": [
+    {
+      "name": "search reports",
+      "plan": {
+        "request": "search reports",
+        "target": "FixtureApp",
+        "steps": [
+          {"action": "type", "role": "AXTextField", "label": "Search", "word": 2},
+          {"action": "press", "role": "AXButton", "label": "Search"}
+        ]
+      }
+    }
+  ]
+}

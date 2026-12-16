@@ -245,10 +245,17 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
+        if let Some(BrainEvent::Error(ref e)) = event
+            && matches!(e.code.as_str(), "bad_event" | "missing_key" | "dry_run_only")
+        {
+            // A rejected request can have no task id and never send task.updated.
+            return Err(format!("brain refused task: {}", e.code.escape_debug()));
+        }
         if let Some(BrainEvent::TaskUpdated(t)) = event {
             match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
+                "failed" => return Err("task failed".into()),
                 _ => {}
             }
         }
@@ -311,6 +318,7 @@ mod tests {
         };
         check(&["done"], u64::MAX, Ok(()), 1);
         check(&["stopped"], 2, Err("task stopped".into()), 1);
+        check(&["failed"], 2, Err("task failed".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
     }

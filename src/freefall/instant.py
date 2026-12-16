@@ -34,7 +34,8 @@ from dataclasses import dataclass
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
-from .commands import MAX_TYPE_CHARS, quote
+from .commands import MAX_TYPE_CHARS, element_dialog, element_name, quote
+from .elements import ElementTable
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
 from .open_links import instant_link, link_error
 
@@ -88,6 +89,9 @@ _SHORTCUT_PHRASES = {
         r"|(?:recarga|recargar|actualiza|actualizar)(?:\s+(?:la|esta)\s+p[aá]gina)?"
     ),
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
+    "address": r"(?:focus|select|open)\s+(?:the\s+)?address\s+bar",
+    "top": r"(?:go|scroll|jump)\s+to\s+(?:the\s+)?top\s+(?:of\s+)?(?:the\s+)?page",
+    "bottom": r"(?:go|scroll|jump)\s+to\s+(?:the\s+)?bottom\s+(?:of\s+)?(?:the\s+)?page",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
 _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
@@ -96,7 +100,7 @@ _SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SH
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
 # when the app input goes to is a known browser; anywhere else (or when the
 # brain does not know the app) the phrase goes to the model. Undo is global.
-BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab"})
+BROWSER_ONLY = frozenset({"find", "back", "forward", "reload", "new_tab", "address", "top", "bottom"})
 # Browser app names as the clients report them (macOS localizedName, the
 # Windows and Linux target's name), lowercased, without ".exe".
 _BROWSER_NAMES = frozenset(
@@ -147,7 +151,12 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
         return ("cmd", "[") if mac else ("alt", "left")
     if name == "forward":
         return ("cmd", "]") if mac else ("alt", "right")
-    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z"}[name]
+    if name in ("top", "bottom"):
+        return (
+            "cmd" if mac else "control",
+            "up" if mac and name == "top" else "down" if mac else "home" if name == "top" else "end",
+        )
+    key = {"find": "f", "reload": "r", "new_tab": "t", "undo": "z", "address": "l"}[name]
     return ("cmd" if mac else "control", key)
 
 
@@ -418,3 +427,39 @@ def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, 
     if not (0 <= lx < w_pt and 0 <= ly < h_pt):
         return None
     return int(lx * frame.width / w_pt), int(ly * frame.height / h_pt)
+
+
+# Exact, user-supplied labels only. No fuzzy match or positional guessing.
+_PRESS_ROLES = frozenset({"AXButton", "AXMenuItem", "AXLink", "AXTab", "AXRadioButton", "AXCheckBox"})
+_FOCUS_ROLES = frozenset({"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"})
+
+
+def named_intent(text: str) -> Intent | None:
+    m = re.fullmatch(r'\s*(click|press|focus)\s+"([^"\r\n]{1,200})"\s*', text, re.I)
+    if not m or not m[2].isprintable() or not m[2].strip():
+        return None
+    return Intent("element_focus" if m[1].lower() == "focus" else "element_press", text=m[2])
+
+
+def named_line(intent: Intent, table: ElementTable | None, frame) -> str | None:
+    if (
+        not table
+        or not frame
+        or table.truncated
+        or table.frame_seq != frame.seq
+        or not table.fits(frame.width, frame.height)
+    ):
+        return None
+    roles = _FOCUS_ROLES if intent.kind == "element_focus" else _PRESS_ROLES
+    # More than one matching name is ambiguous even if one is disabled.
+    matches = [
+        (n, el) for n, el in table.elements.items() if el.get("role") in roles and element_name(el) == intent.text
+    ]
+    if len(matches) != 1:
+        return None
+    n, el = matches[0]
+    if el.get("role") not in roles or el.get("enabled") is False or element_dialog(el):
+        return None
+    # The safety gate still evaluates the element (all names/aliases) and the
+    # client revalidates the AX identity before posting. No raw-pixel fallback.
+    return f"{'focus' if intent.kind == 'element_focus' else 'press'} #{n}"

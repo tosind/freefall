@@ -1,5 +1,5 @@
 """Instant commands: matched before any model call, run through the safety
-gate and the session's mode. No TCP, no model, no key, no real input."""
+gate and the session's mode. No external TCP, no model, no key, no real input."""
 
 import asyncio
 import json
@@ -20,7 +20,7 @@ from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.session import HEADER
 from brain_host import as_brain_host
-from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
+from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, tcp_tests, ws_connection
 
 
 # ------------------------------------------------------------------ grammar
@@ -258,7 +258,7 @@ async def until(ws, kind, **fields):
 class NoNetwork:
     """Fails and counts any attempt to reach the network (unix sockets pass).
 
-    On Windows only, a connection to a socket this process listens on passes
+    In loopback test mode, a connection to a socket this process listens on passes
     too: it never leaves the process, asyncio builds its self-pipe that way
     there, and the test server listens on loopback TCP (ws_test_server).
     The Windows proactor connects with ConnectEx, not socket.connect, so there
@@ -301,7 +301,7 @@ class NoNetwork:
             me.calls.append(("model", args[:1]))
             raise AssertionError("a model was built")
 
-        if sys.platform == "win32":
+        if tcp_tests():
             monkeypatch.setattr(socket.socket, "listen", listen)
         monkeypatch.setattr(socket.socket, "connect", connect)
         monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
@@ -343,6 +343,7 @@ async def ack(ws, c, ok=True, error=None):
 
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
 def test_no_network_passes_only_this_process_listeners_and_only_on_windows(monkeypatch, platform):
+    monkeypatch.delenv("FREEFALL_TEST_TCP", raising=False)
     monkeypatch.setattr(sys, "platform", platform)
     net = NoNetwork(monkeypatch)
     with socket.socket() as server:

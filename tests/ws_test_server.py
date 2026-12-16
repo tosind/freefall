@@ -7,6 +7,7 @@ ephemeral 127.0.0.1 TCP port instead, keeping the requested ws:// path.
 
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import asynccontextmanager
 from tempfile import TemporaryDirectory
@@ -14,6 +15,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 from websockets.asyncio.client import connect, unix_connect
 from websockets.asyncio.server import serve, unix_serve
+
+
+def tcp_tests() -> bool:
+    """Use Windows' loopback transport on POSIX hosts that disallow Unix sockets."""
+    return sys.platform == "win32" or os.environ.get("FREEFALL_TEST_TCP") == "1"
 
 
 def socket_dir() -> TemporaryDirectory:
@@ -24,7 +30,7 @@ def socket_dir() -> TemporaryDirectory:
 @asynccontextmanager
 async def ws_endpoint(handler, path):
     """Serve `handler` and yield a connect(uri) factory."""
-    if sys.platform != "win32":
+    if not tcp_tests():
         async with unix_serve(handler, str(path)):
             yield lambda uri: unix_connect(str(path), uri=uri)
         return

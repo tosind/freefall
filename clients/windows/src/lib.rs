@@ -53,7 +53,23 @@ pub fn disclosure(a: &Args) -> String {
 /// The binary: `--fake` runs the fake backends on any OS; otherwise the real
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // The portable launcher pipes one UTF-8 task to avoid shell quoting,
+    // environment expansion and putting task text in the process list.
+    if args.first().is_some_and(|flag| flag == "--text-stdin") {
+        use std::io::Read;
+        let mut text = String::new();
+        if std::io::stdin().take(16385).read_to_string(&mut text).is_err()
+            || text.len() > 16384
+            || text.contains(['\r', '\n', '\0'])
+            || args.iter().any(|flag| flag == "--text")
+        {
+            eprintln!("expected one UTF-8 task of at most 16384 bytes");
+            return 2;
+        }
+        args[0] = "--text".into();
+        args.insert(1, text);
+    }
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {

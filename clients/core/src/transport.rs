@@ -9,6 +9,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
+use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
 use crate::protocol::SESSION_PATH;
@@ -63,7 +64,19 @@ impl WsTransport {
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("cannot reach the brain: {e}"))?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        let (ws, _resp) = tungstenite::client::client(url, stream).map_err(|e| format!("handshake failed: {e}"))?;
+        let mut request = url.into_client_request().map_err(|_| "invalid local request")?;
+        // Optional per-launch credential. The portable runner starts its own
+        // listener before the child and never puts this value in the URL.
+        if let Some(secret) = std::env::var_os("FREEFALL_PREVIEW_SECRET") {
+            let raw = secret.to_str().ok_or("invalid launch token")?;
+            if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid launch token".into());
+            }
+            let mut value = tungstenite::http::HeaderValue::from_str(raw).map_err(|_| "invalid launch token")?;
+            value.set_sensitive(true);
+            request.headers_mut().insert("x-freefall-preview", value);
+        }
+        let (ws, _resp) = tungstenite::client::client(request, stream).map_err(|_| "local handshake failed")?;
         Ok(WsTransport { ws })
     }
 }

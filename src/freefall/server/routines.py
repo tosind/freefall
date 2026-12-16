@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sys
+from pathlib import Path
+
 from ..brain.loop import RunResult
 from ..clock import ActionTiming
 from ..tasks.routines import Routine
@@ -103,3 +108,41 @@ def handoff(brain, routine: Routine) -> str:
         f"Saved routine: {completed} of {len(routine.steps)} actions already completed. "
         "Check the current screen and finish the original request without repeating successful actions." + label
     )
+
+
+def local_catalog(data_dir: str) -> dict[str, Routine]:
+    """Optional user-authored cross-platform workflows.json. Never write or
+    run it on load; neither MCP callers nor model output can create this file."""
+    path = Path(data_dir).expanduser() / "workflows.json"
+    if not path.exists():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("workflows.json must be a regular local file")
+    if sys.platform == "win32":
+        from ..providers.windows_trust import safe_path
+
+        if not safe_path(path) or not safe_path(path.parent):
+            raise ValueError("workflows.json must be user-owned and not writable by other users")
+    else:
+        for item in (path, path.parent):
+            info = item.stat()
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("workflows.json must be user-owned and not writable by other users")
+    with path.open("rb") as f:
+        raw = f.read(128 * 1024 + 1)
+    if len(raw) > 128 * 1024:
+        raise ValueError("workflows.json is too large")
+    data = json.loads(raw)
+    if not isinstance(data, dict) or set(data) != {"routines"}:
+        raise ValueError("invalid workflows.json")
+    result = catalog(data)
+    if any(step.action == "plan" for routine in result.values() for step in routine.steps):
+        raise ValueError("local workflows require explicit element steps")
+    return result
+
+
+def combined_catalog(app_routines: dict[str, Routine], data_dir: str) -> dict[str, Routine]:
+    local = local_catalog(data_dir)
+    if set(local) & set(app_routines):
+        raise ValueError("duplicate routine name in app and workflows.json")
+    return {**app_routines, **local}

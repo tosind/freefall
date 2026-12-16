@@ -11,8 +11,7 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from websockets.asyncio.client import unix_connect
-from websockets.asyncio.server import unix_serve
+from ws_test_server import ws_connection
 
 import pytest
 from test_chatgpt_provider import STUB, _ignore_real_codex_install, jpeg_frame, send  # noqa: F401  (autouse fixture)
@@ -22,7 +21,7 @@ from freefall.providers import chatgpt
 from freefall.server import Hub
 from freefall.server import session as session_mod
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang fixture")
 
 
 @pytest.fixture
@@ -61,10 +60,7 @@ def app_servers(codex):
 
 async def session(hub, work):
     with TemporaryDirectory(dir="/tmp") as tmp:
-        async with (
-            unix_serve(hub.websocket, tmp + "/ws"),
-            unix_connect(tmp + "/ws", uri="ws://localhost/v1/session") as ws,
-        ):
+        async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             await send(ws, "session.create", mode="dry-run", modes=["dry-run"], target_app="FixtureApp")
             async with asyncio.timeout(5):
                 while json.loads(await ws.recv())["type"] != "session.created":
