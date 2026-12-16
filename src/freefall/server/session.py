@@ -22,6 +22,7 @@ from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
+from ..brain.loop import RunResult
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
 from ..config import split_spec
@@ -950,7 +951,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0])
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, routine_only=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -959,8 +960,14 @@ class Session:
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         routine = None
-        if user and key is None and provider is None:
-            routine = routines.match(self.routines, text)
+        if (user or routine_only) and key is None and provider is None:
+            routine = routines.match(
+                routines.combined_catalog(self.routines, self.cfg.data_dir) if routine_only else self.routines,
+                text,
+                exact=routine_only,
+            )
+            if routine_only and routine is None:
+                raise ValueError("unknown routine")
             if routine and (
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
             ):
@@ -973,15 +980,22 @@ class Session:
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
+            # Named AX actions skip the vision model when the current private
+            # frame has one exact enabled target. Otherwise use the normal planner.
+            if self.private_capture and (mode or self.mode) != "guide":
+                named = instant.named_intent(text)
+                if named and instant.named_line(named, self.elements.latest, self.ring.newest()):
+                    return self.start_instant(text, named, mode, decider, user=user)
             intent = instant.match(
                 text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
-        self.require_key(provider or self.cfg.provider)
+        if not routine_only:
+            self.require_key(provider or self.cfg.provider)
         # A scripted planner (fake:demo and friends) replays fixed clicks and
         # keys without looking at the screen: never let them reach a real app.
-        if scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
+        if not routine_only and scripted(provider or self.cfg.provider) and not self.scripted_ok(mode or self.mode):
             raise DryRunOnly()
         previous = self.mode
         self.mode = mode or self.mode
@@ -999,7 +1013,7 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        self.job = asyncio.create_task(self.plan(b, t, routine, routine_only=routine_only))
         return self.describe(t)
 
     def note_frames_held(self, reason):
@@ -1034,7 +1048,7 @@ class Session:
             await self.label("Listening")
             await self.publish_tasks()
 
-    async def plan(self, b, t, routine=None):
+    async def plan(self, b, t, routine=None, routine_only=False):
         candidate = None
         try:
             await self.publish_tasks()
@@ -1047,7 +1061,11 @@ class Session:
                         result = await b.run(t.title)
                     else:
                         result = await routines.replay(b, routine)
-                        if result is None:
+                        if result is None and routine_only:
+                            result = RunResult(
+                                "stopped", "Routine target changed; no automatic retries or model fallback."
+                            )
+                        elif result is None:
                             if self.guard_tripped() or self.stopping:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
@@ -1156,11 +1174,17 @@ class Session:
                 # Frames held by the app: the newest is from before the hold.
                 if (why := await b._wait_frames()) is not None:
                     raise instant.InstantError(f"Nothing was done: the app stopped sending the screen ({why}).")
+                await self.publish_tasks()
                 frame = self.ring.newest() or await self.ring.wait_first()
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
-                lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
-                await self.publish_tasks()
+                if intent.kind.startswith("element_"):
+                    line = instant.named_line(intent, self.elements.latest, frame)
+                    if not self.private_capture or line is None:
+                        raise instant.InstantError("Named target changed or is ambiguous; nothing was done.")
+                    lines = [line]
+                else:
+                    lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 await b.raw(lines)
             failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
@@ -1523,8 +1547,26 @@ class Session:
             case "stop":
                 await self.stop()
                 return dict(stopped=True)
+            case "routines":
+                if not self.private_capture:
+                    return []
+                return [
+                    {"name": name, "target": r.target, "steps": len(r.steps)}
+                    for name, r in routines.combined_catalog(self.routines, self.cfg.data_dir).items()
+                    if r.target == self.target_app
+                ]
+            case "run_routine":
+                name, mode = args.get("name"), args.get("mode", "dry-run")
+                if not isinstance(name, str) or not name.isprintable() or not 0 < len(name) <= 80:
+                    raise ValueError("invalid routine name")
+                if mode not in ("dry-run", "background"):
+                    raise ValueError("MCP routines support dry-run or background only")
+                if not self.private_capture:
+                    raise ValueError("share the routine's target app first")
+                return await self.start("run " + name, mode=mode, routine_only=True)
             case "run_task":
                 args.pop("user", None)
+                args.pop("routine_only", None)
                 # The caller names where frames go only within what the user
                 # configured (public #957): anything else is refused, never
                 # swapped for another backend.

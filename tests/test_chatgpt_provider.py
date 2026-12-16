@@ -31,9 +31,8 @@ from freefall.types import Frame
 STUB = Path(__file__).with_name("codex_stub.py")
 MSGS = [Message("system", "SYSTEM PROMPT"), Message("user", "Task: open a new Safari tab")]
 FRAME = Frame(b"\xff\xd8jpeg", 64, 40, 0.0)
-# Trusting a Codex rests on POSIX owners and mode bits; on Windows none is
-# trusted (test_doctor_without_posix_ownership_checks), and the stub runs by shebang.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="no Codex is trusted on Windows yet")
+# These fixtures run by POSIX shebang. Native Windows ACLs have separate tests.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX shebang fixture")
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +50,7 @@ def codex(tmp_path, monkeypatch):
     Codex a trimmed environment, so the stub's settings travel in a file the
     wrapper loads, not in environment variables."""
     if sys.platform == "win32":
-        pytest.skip("no Codex is trusted on Windows yet")
+        pytest.skip("POSIX shebang fixture")
     exe = tmp_path / "bin" / "codex"
     exe.parent.mkdir()
     settings = tmp_path / "stub-settings.json"
@@ -119,9 +118,16 @@ def unexpected_status(_):
 
 
 def test_doctor_without_posix_ownership_checks(tmp_path, monkeypatch):
-    """Windows has no getuid. Neither discovery nor an explicit path can establish trust."""
+    """When ownership APIs are unavailable, discovery and explicit paths fail closed."""
     exe = make_exe(tmp_path / "bin/codex")
     monkeypatch.delattr(os, "getuid", raising=False)
+    if sys.platform == "win32":
+        from freefall.providers import windows_trust
+
+        def unavailable():
+            raise OSError("ACL lookup unavailable")
+
+        monkeypatch.setattr(windows_trust, "current_sid", unavailable)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("PATH", str(exe.parent))
     monkeypatch.delenv("FREEFALL_CODEX_BIN", raising=False)
@@ -808,3 +814,9 @@ def test_open_a_new_safari_tab_reaches_a_dry_run_action_on_fixture_app(codex):
         f"\nDONE CHECK: {len(cmds)} dry-run command(s) {[c['line'] for c in cmds]}, "
         f"{len(safety)} safety check(s) allow, final state {final['state']}"
     )
+
+
+def test_chatgpt_plan_never_uses_api_key_billing(codex):
+    codex.mode("api-key")
+    with pytest.raises(ProviderError, match="requires a ChatGPT sign-in"):
+        collect(provider_for(codex))

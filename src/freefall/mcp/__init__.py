@@ -165,6 +165,37 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
+    async def freefall_routines() -> list[dict]:
+        """List user-saved routines for the currently shared private app (names and step counts only)."""
+        return await bridge.call("routines")
+
+    @m.tool()
+    async def freefall_run_routine(name: str, mode: Literal["dry-run", "background"] = "dry-run") -> dict:
+        """Run an exact saved routine in the shared app. Defaults to dry-run. A changed
+        or ambiguous target stops instead of guessing, retrying or calling a planner."""
+        return await bridge.call("run_routine", name=name, mode=mode)
+
+    @m.tool()
+    async def freefall_wait_task(id: int, timeout_seconds: int = 30) -> dict:
+        """Wait for a task without returning screen images. Timeout does not cancel or retry it."""
+        if not 1 <= timeout_seconds <= 60:
+            raise ValueError("timeout_seconds must be 1–60")
+        deadline = asyncio.get_running_loop().time() + timeout_seconds
+        status = {"task_id": id, "state": "unknown"}
+        while True:
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                return {**status, "wait_timed_out": True}
+            try:
+                async with asyncio.timeout(left):
+                    status = await bridge.call("task_status", id=id)
+            except TimeoutError:
+                return {**status, "wait_timed_out": True}
+            if status.get("state") in ("done", "stopped", "failed"):
+                return status
+            await asyncio.sleep(min(max(deadline - asyncio.get_running_loop().time(), 0), 0.25))
+
+    @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
         """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
         return await bridge.call("act", lines=lines)

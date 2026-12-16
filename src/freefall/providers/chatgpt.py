@@ -41,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -54,7 +55,7 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
     'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
@@ -134,8 +135,22 @@ _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 
 
 def _candidate_dirs(home: Path) -> list[str]:
-    """Where `codex` usually lives. Searched before PATH, so an earlier PATH
-    folder cannot shadow a normal install."""
+    """Where Codex usually lives, before PATH."""
+    if sys.platform == "win32":
+        npm = home / "AppData/Roaming/npm"
+        local = home / "AppData/Local"
+        dirs = [str(home / ".local/bin"), str(home / ".cargo/bin"), str(local / "Microsoft/WinGet/Links")]
+        package = npm / "node_modules/@openai/codex"
+        bases = [
+            package,
+            *map(Path, glob(str(package / "node_modules/@openai/codex-win32-*"))),
+            *map(Path, glob(str(npm / "node_modules/@openai/codex-win32-*"))),
+        ]
+        for base in bases:
+            for leaf in ("codex", "bin"):
+                dirs += sorted(glob(str(base / "vendor/*" / leaf)))
+        dirs += sorted(glob(str(local / "Microsoft/WinGet/Packages/OpenAI.Codex*")))
+        return dirs
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -150,17 +165,29 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
-        return (
-            "Freefall could not find a trusted Codex CLI because file ownership checks "
-            "are unavailable on this platform. Choose another provider."
-        )
-    return None
+    """Never fall back to unverified executable ownership."""
+    if sys.platform == "win32":
+        from .windows_trust import current_sid
+
+        try:
+            current_sid()
+            return None
+        except (OSError, ValueError, AttributeError):
+            pass
+    elif hasattr(os, "getuid"):
+        return None
+    return (
+        "Freefall could not find a trusted Codex CLI because file ownership checks "
+        "are unavailable on this platform. Choose another provider."
+    )
 
 
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    if sys.platform == "win32":
+        from .windows_trust import safe_path
+
+        return safe_path(path)
     if ownership_issue():
         return False
     try:
@@ -177,6 +204,10 @@ def trusted_executable(path: str | Path) -> str | None:
     nobody but root, admins or this user can replace: the file, its folder,
     and the file and folder a symlink points to. Else None."""
     p = Path(path)
+    if sys.platform == "win32":
+        from .windows_trust import trusted_binary
+
+        return str(p) if trusted_binary(p) else None
     if not p.is_absolute():
         return None
     try:
@@ -225,7 +256,7 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
+        found = trusted_executable(os.path.join(folder, "codex.exe" if sys.platform == "win32" else "codex"))
         if found:
             return found
     return None
@@ -261,12 +292,35 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    keep = _ENV_KEEP
+    if sys.platform == "win32":
+        keep = keep | {
+            "SYSTEMROOT",
+            "WINDIR",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "PROGRAMDATA",
+            "SYSTEMDRIVE",
+        }
+    if sys.platform == "win32":
+        allowed = {x.upper() for x in keep}
+        out = {k: v for k, v in env.items() if k.upper() in allowed or k.startswith("LC_")}
+    else:
+        out = {k: v for k, v in env.items() if k in keep or k.startswith("LC_")}
+    system_paths = _SYSTEM_PATH
+    if sys.platform == "win32":
+        root = env.get("SYSTEMROOT", env.get("SystemRoot", r"C:\Windows"))
+        system_paths = [str(Path(root) / "System32"), root]
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
-        *_candidate_dirs(home or Path.home()),
-        *_SYSTEM_PATH,
+        *([] if sys.platform == "win32" else _candidate_dirs(home or Path.home())),
+        *system_paths,
     ]
     path: list[str] = []
     for f in folders:
@@ -623,15 +677,19 @@ class CodexClient:
 
 
 # One app-server per command line, on the event loop that started it.
-_CLIENTS: dict[tuple[str, ...], CodexClient] = {}
-_LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+_CLIENTS: dict[tuple[str | None, ...], CodexClient] = {}
+_LOCKS: dict[tuple[str | None, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+# Only populated after a production launch has enumerated and disabled all
+# MCP servers and verified the running process. Reuse that exact process,
+# not its launch flags for a new process.
+_WARM: dict[tuple[str, str | None], CodexClient] = {}
 
 
 async def shared_client(
     argv: list[str], cwd: str | None, transport_factory: Callable[[list[str], str | None], Transport] | None = None
 ) -> CodexClient:
     loop = asyncio.get_running_loop()
-    key = tuple(argv)
+    key = (cwd, *argv)
     if key not in _LOCKS or _LOCKS[key][0] is not loop:
         _LOCKS[key] = (loop, asyncio.Lock())
     async with _LOCKS[key][1]:
@@ -661,6 +719,7 @@ async def close_all() -> None:
         _CLIENTS.pop(key, None)
         await client.close()
     _LOCKS.clear()
+    _WARM.clear()
 
 
 # ------------------------------------------------------------------------ provider
@@ -733,12 +792,24 @@ class ChatGPTProvider:
         return self._argv
 
     async def _client(self) -> CodexClient:
-        argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
-        if self.workdir:
-            Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-        client = await shared_client(argv, self.workdir, self._factory)
+        key = (self.codex_bin, self.workdir) if self.codex_bin and self._factory is None else None
+        warm = _WARM.get(key) if key and self._argv is None else None
+        if warm and not warm.closed and warm.loop is asyncio.get_running_loop():
+            client = warm
+        else:
+            production_launch = key is not None and self._argv is None
+            # When the old server exits, enumerate features and MCP servers again.
+            argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
+            if self.workdir:
+                Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            client = await shared_client(argv, self.workdir, self._factory)
+            if production_launch:
+                _WARM[key] = client
+                self._argv = None
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+        if not isinstance(client.account, dict) or client.account.get("type") != "chatgpt":
+            raise ProviderError("ChatGPT plan mode requires a ChatGPT sign-in, not an API key. " + SIGN_IN_HINT)
         return client
 
     async def warm(self) -> None:
